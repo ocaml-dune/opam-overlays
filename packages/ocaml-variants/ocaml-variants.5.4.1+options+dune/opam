@@ -1,0 +1,21 @@
+opam-version: "2.0"
+license: "LGPL-2.1-or-later WITH OCaml-LGPL-linking-exception"
+synopsis: "Relocatable OCaml 5.4.1, with options"
+maintainer: "Dune maintainers"
+authors: [
+  "Xavier Leroy"
+  "Damien Doligez"
+  "Alain Frisch"
+  "Jacques Garrigue"
+  "Didier Rémy"
+  "KC Sivaramakrishnan"
+  "Jérôme Vouillon"
+]
+homepage: "https://ocaml.org"
+bug-reports: "https://github.com/ocaml-dune/opam-overlays/issues"
+dev-repo: "git+https://github.com/Alizter/ocaml.git#relocatable-5.4.1"
+depends: [
+  "ocaml-compiler" {= "5.4.1+dune"}
+]
+conflict-class: "ocaml-core-compiler"
+flags: compiler
