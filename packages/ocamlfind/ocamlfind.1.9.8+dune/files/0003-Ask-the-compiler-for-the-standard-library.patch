@@ -1,0 +1,195 @@
+Ask the compiler for the standard library when relocated
+
+The location of the Standard Library was recorded at build time, in the
+executable and in the search path of findlib.conf. Dune builds the compiler
+inside the workspace and shares built packages between workspaces through its
+cache, so the recorded location can belong to another workspace: ocamlfind
+then reads the ld.conf of that workspace, and fails once it is removed.
+
+When configured with -with-relative-paths-at, and unless the configuration
+file or OCAMLLIB/CAMLLIB say otherwise, find the Standard Library of the
+compiler which is going to be used: look the compiler up in PATH and take
+../lib/ocaml if it holds stdlib.cma, otherwise run "ocamlc -where". If both
+fail, warn and use the recorded location. ld.conf follows the Standard
+Library. findlib.conf only records the relative entry, and the Standard Library is
+added to the search path at run time for OCaml 5, which installs its META
+files there.
+
+diff --git a/configure b/configure
+index 08221f9..2c06356 100755
+--- a/configure
++++ b/configure
+@@ -753,7 +753,9 @@ esac
+ if [ $with_relative_paths -gt 0 ]; then
+     # if configured with relative paths we add the relative path to the search path
+     relative_paths="true"
+-    ocamlpath="${relative_site_lib}${path_sep}${ocamlpath}"
++    # Only the relative entry: the absolute locations known at this point are
++    # those of the build, and the Standard Library is found at run time.
++    ocamlpath="${relative_site_lib}"
+ else
+     relative_paths="false"
+ fi
+diff --git a/src/findlib/findlib.ml b/src/findlib/findlib.ml
+index a23778b..eb21870 100644
+--- a/src/findlib/findlib.ml
++++ b/src/findlib/findlib.ml
+@@ -144,6 +144,98 @@ let relocate_paths ~config_file paths =
+   String.concat sep paths
+ ;;
+ 
++(* The standard library of the compiler found at run time. A relocated
++   findlib is not necessarily used with the compiler installation it was
++   built with: the location recorded at build time may be gone, or may belong
++   to another installation. *)
++
++let is_directory dir = try Sys.is_directory dir with Sys_error _ -> false
++
++let is_file file = Sys.file_exists file && not (is_directory file)
++
++(* [ocamlc] is a program name, not a command line: the frontend passes it
++   as is to Unix.create_process. This is the same lookup, done by hand
++   because the library does not depend on Unix. *)
++let find_program name =
++  if Filename.basename name <> name then
++    if is_file name then Some name else None
++  else
++    let exts = if Sys.os_type = "Unix" then [ "" ] else [ ""; ".exe" ] in
++    let dirs =
++      try String.split_on_char Fl_split.path_separator (Sys.getenv "PATH")
++      with Not_found -> [] in
++    List.find_map
++      (fun dir ->
++         if dir = "" then None
++         else
++           List.find_map
++             (fun ext ->
++                let file = Filename.concat dir (name ^ ext) in
++                if is_file file then Some file else None)
++             exts)
++      dirs
++
++(* <prefix>/bin/ocamlc and <prefix>/lib/ocaml/stdlib.cma: the layout of
++   every compiler installed below a single prefix, in which case there is no
++   need to run anything. *)
++let stdlib_beside_compiler ocamlc =
++  match find_program ocamlc with
++  | None -> None
++  | Some file when Filename.is_relative file -> None
++  | Some file ->
++    let prefix = Filename.dirname (Filename.dirname file) in
++    let dir = Filename.concat (Filename.concat prefix "lib") "ocaml" in
++    if is_file (Filename.concat dir "stdlib.cma") then Some dir else None
++
++let first_line file =
++  let ch = open_in file in
++  match input_line ch with
++  | line -> close_in ch; line
++  | exception End_of_file -> close_in ch; ""
++  | exception e -> close_in_noerr ch; raise e
++
++(* The answer of "ocamlc -where". Neither a missing compiler nor an unusable
++   temporary directory is an error. *)
++let stdlib_of_compiler ocamlc =
++  match Filename.temp_file "findlib" ".where" with
++  | exception Sys_error _ -> None
++  | tmp ->
++    let remove () = try Sys.remove tmp with Sys_error _ -> () in
++    let command =
++      let win32 = Sys.os_type = "Win32" in
++      let command =
++        Printf.sprintf "%s -where > %s 2> %s"
++          (Filename.quote ocamlc) (Filename.quote tmp)
++          (if win32 then "NUL" else "/dev/null") in
++      (* cmd.exe removes the first and the last quote of the line *)
++      if win32 then "\"" ^ command ^ "\"" else command in
++    match if Sys.command command = 0 then first_line tmp else "" with
++    | exception Sys_error _ -> remove (); None
++    | exception e -> remove (); raise e
++    | line ->
++      remove ();
++      let n = String.length line in
++      let dir =
++        if n > 0 && line.[n-1] = '\r' then String.sub line 0 (n-1)
++        else line in
++      if dir <> "" && is_directory dir then Some dir else None
++
++let default_stdlib ocamlc =
++  if not Findlib_config.uses_relative_paths then Findlib_config.ocaml_stdlib
++  else
++    match stdlib_beside_compiler ocamlc with
++    | Some dir -> dir
++    | None ->
++      match stdlib_of_compiler ocamlc with
++      | Some dir -> dir
++      | None ->
++        let dir = Findlib_config.ocaml_stdlib in
++        prerr_endline
++          ("ocamlfind: [WARNING] Cannot find the standard library of `"
++           ^ ocamlc ^ "'; assuming the one ocamlfind was built with: " ^ dir
++           ^ (if is_directory dir then "" else " (missing)"));
++        dir
++
+ let init
+       ?env_ocamlpath ?env_ocamlfind_destdir ?env_ocamlfind_metadir
+       ?env_ocamlfind_commands ?env_ocamlfind_ignore_dups_in
+@@ -234,8 +326,8 @@ let init
+ 	    Fl_split.path (lookup "path" ""),
+ 	    (lookup "destdir" ""),
+ 	    (lookup "metadir" "none"),
+-	    (lookup "stdlib" Findlib_config.ocaml_stdlib),
+-	    (lookup "ldconf" Findlib_config.ocaml_ldconf)
++	    (lookup "stdlib" ""),
++	    (lookup "ldconf" "")
+ 	  ) in
+         if not !found && config_preds <> [] then
+           prerr_endline("ocamlfind: [WARNING] Undefined toolchain: " ^ 
+@@ -250,8 +342,8 @@ let init
+ 	  [],
+ 	  "",
+           "none",
+-	  Findlib_config.ocaml_stdlib,
+-	  Findlib_config.ocaml_ldconf
++	  "",
++	  ""
+ 	)
+     )
+   in
+@@ -309,7 +401,7 @@ let init
+ 
+   let ocamlc, ocamlopt, ocamlcp, ocamloptp, ocamlmklib, ocamlmktop,
+       ocamldep, ocamlbrowser, ocamldoc,
+-      search_path, destdir, metadir, stdlib, ldconf =
++      search_path, destdir, metadir =
+     (try List.assoc "ocamlc"     env_commands with Not_found -> sys_ocamlc),
+     (try List.assoc "ocamlopt"   env_commands with Not_found -> sys_ocamlopt),
+     (try List.assoc "ocamlcp"    env_commands with Not_found -> sys_ocamlcp),
+@@ -321,10 +413,25 @@ let init
+     (try List.assoc "ocamldoc"   env_commands with Not_found -> sys_ocamldoc),
+     (env_search_path @ sys_search_path),
+     (if env_destdir = "" then sys_destdir else env_destdir),
+-    (if env_metadir = "" then sys_metadir else env_metadir),
+-    (if env_stdlib  = "" then sys_stdlib  else env_stdlib),
+-    (if env_ldconf  = "" then sys_ldconf  else env_ldconf)
++    (if env_metadir = "" then sys_metadir else env_metadir)
+   in
++  let stdlib =
++    if env_stdlib <> "" then env_stdlib
++    else if sys_stdlib <> "" then sys_stdlib
++    else default_stdlib ocamlc in
++  let ldconf =
++    if env_ldconf <> "" then env_ldconf
++    else if sys_ldconf <> "" then sys_ldconf
++    else Filename.concat stdlib "ld.conf" in
++  (* OCaml 5 installs its own META files in the Standard Library, which
++     the configuration file of a relocatable installation does not record *)
++  let search_path =
++    if Findlib_config.uses_relative_paths
++       && Findlib_config.ocaml_has_meta_files
++       && not (List.mem (Fl_split.norm_dir stdlib)
++                 (List.map Fl_split.norm_dir search_path))
++    then search_path @ [ stdlib ]
++    else search_path in
+ 
+   init_manually
+     ~ocamlc_command: ocamlc

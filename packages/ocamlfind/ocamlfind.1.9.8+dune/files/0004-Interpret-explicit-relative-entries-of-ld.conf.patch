@@ -1,0 +1,32 @@
+Interpret explicit-relative entries of ld.conf
+
+Relocatable OCaml writes "./stublibs" and "." to ld.conf, which are relative
+to the directory of ld.conf. Reading them relative to the current directory
+made every compilation print
+
+  ocamlfind: [WARNING] Cannot read directory ./stublibs which is mentioned in ld.conf
+
+Adapted from https://github.com/ocaml/ocamlfind/pull/122 by David Allsopp.
+
+diff --git a/src/findlib/frontend.ml b/src/findlib/frontend.ml
+index 9b13f95..0817baa 100644
+--- a/src/findlib/frontend.ml
++++ b/src/findlib/frontend.ml
+@@ -302,7 +302,16 @@ let conflict_report incpath pkglist =
+    *)
+   let ldconf = ocaml_ldconf() in
+   if ldconf <> "ignore" then begin
+-    let dll_dirs = remove_dups (read_ldconf ldconf) in
++    (* Explicit-relative lines, as written by Relocatable OCaml, are relative
++       to the directory of ld.conf *)
++    let effective_dir line =
++      if line = Filename.current_dir_name ||
++         line = Filename.parent_dir_name ||
++         (Filename.is_relative line && not (Filename.is_implicit line)) then
++        Filename.concat (Filename.dirname ldconf) line
++      else line in
++    let dll_dirs =
++      remove_dups (List.map effective_dir (read_ldconf ldconf)) in
+     let dll_pairs =
+       List.flatten
+ 	(List.map

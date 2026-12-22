@@ -38,6 +38,18 @@ install: [
   [make "install"]
   ["install" "-m" "0755" "ocaml-stub" "%{bin}%/ocaml"] {ocaml:preinstalled}
 ]
+extra-files: [
+  ["0001-Fix-FINDLIB_PATH-when-using-relative-paths.patch" "md5=c7ff651b2d42dd3bc173429efd8ccb9a"]
+  ["0002-Locate-the-installation-from-ocamlfind-and-topfind.patch" "md5=0a3b8034cc8e628154a723ad65483515"]
+  ["0003-Ask-the-compiler-for-the-standard-library.patch" "md5=2960c37f35c0246667c3e6a0c1a17291"]
+  ["0004-Interpret-explicit-relative-entries-of-ld.conf.patch" "md5=584f6b05d80ccebc01246d0a1ef27750"]
+]
+patches: [
+  "0001-Fix-FINDLIB_PATH-when-using-relative-paths.patch"
+  "0002-Locate-the-installation-from-ocamlfind-and-topfind.patch"
+  "0003-Ask-the-compiler-for-the-standard-library.patch"
+  "0004-Interpret-explicit-relative-entries-of-ld.conf.patch"
+]
 dev-repo: "git+https://github.com/ocaml/ocamlfind.git"
 url {
   src:

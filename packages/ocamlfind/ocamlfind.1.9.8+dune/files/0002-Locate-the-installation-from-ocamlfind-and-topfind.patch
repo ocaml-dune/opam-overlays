@@ -1,0 +1,296 @@
+Locate the installation from the ocamlfind executable and the topfind script
+
+When configured with -with-relative-paths-at, the installation prefix was only
+discovered from environment variables set by opam or Dune (OPAM_SWITCH_PREFIX,
+CAML_LD_LIBRARY_PATH, OCAML_TOPLEVEL_PATH). These are unrelated to ocamlfind:
+they can be missing, reset by another package, or point at another
+installation of ocamlfind. The fallback was a location recorded at build time,
+inside a Dune sandbox which no longer exists.
+
+The two entry points do know where they are installed:
+
+- the ocamlfind executable, from the path it was invoked with (argv[0],
+  looked up in PATH when it is a bare name) and then from
+  Sys.executable_name. Symbolic links are followed until an installation is
+  found, so that an installation which is presented through links, next to
+  other packages, is preferred to the directory the file really is in.
+- the topfind script, from Toploop.input_name, which the toplevel sets to the
+  path it found the script at for the duration of #use.
+
+Both record the prefix in Findlib_config.self_location, which takes precedence
+over the environment variables. topfind also does so in a toplevel which
+already links findlib.
+
+The variables remain as a fallback for programs which merely link the
+library. OCAMLPATH is now tried first among them: an entry holding the findlib
+package, next to a findlib.conf, is the installation the program was built
+against, whereas OPAM_SWITCH_PREFIX can be the opam switch of the user.
+
+$PREFIX in findlib.conf is now expanded relative to the configuration file
+being read rather than to the discovered location, so that it is correct when
+the file is given by OCAMLFIND_CONF.
+
+Record findlib.internal and findlib.top as already loaded in topfind:
+#require "findlib" used to load findlib.cma a second time, replacing the
+Findlib module with a fresh instance.
+
+When no installation is found, topfind falls back to SITELIB/findlib rather
+than SITELIB/lib/findlib.
+
+diff --git a/src/findlib/findlib.ml b/src/findlib/findlib.ml
+index 9021561..a23778b 100644
+--- a/src/findlib/findlib.ml
++++ b/src/findlib/findlib.ml
+@@ -124,17 +124,21 @@ let path_to_relocate path =
+   | false -> None
+   | true -> Some (String.sub path len (String.length path - len))
+                                                    
+-let relocate_paths paths =
++(* $PREFIX denotes the installation prefix of the configuration file being
++   read, which is <prefix>/lib/findlib.conf or <prefix>/etc/findlib.conf. This
++   way the expansion does not depend on how the file was located, e.g. by
++   OCAMLFIND_CONF. *)
++let relocate_paths ~config_file paths =
++  let install_location =
++    Filename.dirname (Filename.dirname config_file) in
+   let paths =
+     String.split_on_char Fl_split.path_separator paths
+     |> List.filter_map (fun path ->
+       match path_to_relocate path with
+       | None -> Some path
+-      | Some path -> (
+-        match Lazy.force Findlib_config.location with
+-        | Some install_location ->
+-          Some (Filename.concat install_location path)
+-        | None -> None))
++      | Some path ->
++        if Filename.is_relative config_file then None
++        else Some (install_location ^ path))
+   in
+   let sep = String.make 1 Fl_split.path_separator in
+   String.concat sep paths
+@@ -214,7 +218,7 @@ let init
+           found := !found || explicit_preds;
+ 	  try 
+             Fl_metascanner.lookup name config_preds vars
+-            |> relocate_paths
++            |> relocate_paths ~config_file
+ 	  with Not_found -> default
+ 	in
+         let config_tuple =
+diff --git a/src/findlib/findlib_config.mlp b/src/findlib/findlib_config.mlp
+index cbcc374..0b3bf69 100644
+--- a/src/findlib/findlib_config.mlp
++++ b/src/findlib/findlib_config.mlp
+@@ -16,9 +16,17 @@ let findlib_conf_of_path path =
+   | Some etc_path -> etc_path
+   | None -> path / "lib" / "findlib.conf"
+ 
++(* [Filename.dirname] which skips over "." components: the parent of
++   "bin/./ocamlfind" is "bin" and not "bin/." *)
++let rec parent path =
++  let dir = Filename.dirname path in
++  if Filename.basename dir = Filename.current_dir_name && dir <> path then
++    parent dir
++  else dir
++
+ let install_dir_from_binary path =
+-  let exe_dir = Filename.dirname path in
+-  let install_dir = Filename.dirname exe_dir in
++  let exe_dir = parent path in
++  let install_dir = parent exe_dir in
+   let config_path = findlib_conf_of_path install_dir in
+   match Sys.file_exists config_path with
+   | true -> Some install_dir
+@@ -45,6 +53,20 @@ let install_dir_from_ld_library_path paths =
+     | false -> None)
+ ;;
+ 
++(* An entry of OCAMLPATH which holds the findlib package itself is the
++   library directory of the installation findlib belongs to. *)
++let install_dir_from_ocamlpath paths =
++  String.split_on_char Fl_split.path_separator paths
++  |> List.find_map (fun dir ->
++    match Sys.file_exists (dir / "findlib" / "META") with
++    | false -> None
++    | true ->
++      let prefix = Filename.dirname dir in
++      (match Sys.file_exists (findlib_conf_of_path prefix) with
++       | true -> Some prefix
++       | false -> None))
++;;
++
+ let install_dir_from_ocaml_toplevel_path = install_dir_from_binary
+ 
+ let install_dir_from_opam_switch_prefix path =
+@@ -52,6 +74,12 @@ let install_dir_from_opam_switch_prefix path =
+   | false -> None
+   | true -> Some path
+ 
++(* The installation prefix as determined by the running program. The library
++   has no way of knowing where it is installed, but the ocamlfind executable
++   knows its own path and the topfind script knows the path the toplevel
++   loaded it from. They record the prefix here before Findlib is used. *)
++let self_location : string option ref = ref None
++
+ let default = "@CONFIGFILE@"
+ let fallback = Option.value ~default
+ 
+@@ -70,7 +98,11 @@ let uses_relative_paths = @RELATIVE_PATHS@
+ 
+ (* the location where we assume to be installed in *)
+ let location = lazy (
++  match !self_location with
++  | Some _ as found -> found
++  | None ->
+   try_vars [
++    ("OCAMLPATH", install_dir_from_ocamlpath);
+     ("OPAM_SWITCH_PREFIX", install_dir_from_opam_switch_prefix);
+     ("CAML_LD_LIBRARY_PATH", install_dir_from_ld_library_path);
+     ("OCAML_TOPLEVEL_PATH", install_dir_from_ocaml_toplevel_path);
+diff --git a/src/findlib/frontend.ml b/src/findlib/frontend.ml
+index 2f24afc..9b13f95 100644
+--- a/src/findlib/frontend.ml
++++ b/src/findlib/frontend.ml
+@@ -2568,6 +2568,56 @@ let print_ppx () =
+ ;;
+ 
+ 
++(* Unlike the library, the executable knows where it is installed: when
++   configured with relative paths, look for the configuration file relative
++   to the executable. Sys.executable_name is the resolved path for a native
++   executable but the path used for the invocation for a bytecode one, so
++   symbolic links are followed until an installation is found. *)
++let locate_self () =
++  let absolute path =
++    if Filename.is_relative path then
++      Filename.concat (Sys.getcwd ()) path
++    else path in
++  let rec follow n path =
++    match Findlib_config.install_dir_from_binary path with
++    | Some _ as found -> found
++    | None ->
++      if n = 0 then None
++      else
++        match (try Some (Unix.readlink path) with _ -> None) with
++        | None -> None
++        | Some target ->
++          follow (n - 1)
++            (if Filename.is_relative target then
++               Filename.concat (Filename.dirname path) target
++             else target) in
++  let resolve exe =
++    if Filename.basename exe <> exe then Some (absolute exe)
++    else
++      (* The runtime could not resolve the name, look it up as the shell did *)
++      let rec search = function
++        | [] -> None
++        | dir :: dirs ->
++          let file = Filename.concat dir exe in
++          if Sys.file_exists file then Some (absolute file) else search dirs in
++      search
++        (try Fl_split.path (Sys.getenv "PATH") with Not_found -> []) in
++  let locate exe =
++    match resolve exe with
++    | None -> None
++    | Some exe -> follow 32 exe in
++  (* Prefer the path used for the invocation, as for a bytecode executable *)
++  match locate Sys.argv.(0) with
++  | Some _ as found -> found
++  | None -> locate Sys.executable_name
++;;
++
++let () =
++  if Findlib_config.uses_relative_paths then
++    Findlib_config.self_location := (try locate_self () with _ -> None)
++;;
++
++
+ let rec select_mode () =
+   let k = !Arg.current in
+   let m_string = try arg (k+1) with Not_found -> raise Usage in
+diff --git a/src/findlib/topfind.in b/src/findlib/topfind.in
+index b630bd5..e125b94 100644
+--- a/src/findlib/topfind.in
++++ b/src/findlib/topfind.in
+@@ -89,19 +89,40 @@ let rec try_vars = function
+       | Some _ as found -> found))
+ in
+ 
++(* While a file is being #use'd, the toplevel records the path it found the
++   file at. This script is installed as <prefix>/lib/toplevel/topfind or in the
++   standard library, <prefix>/lib/ocaml/topfind. *)
++let self_location =
++  let script = !Toploop.input_name in
++  let script =
++    if Filename.is_relative script then Sys.getcwd () / script else script
++  in
++  let rec parent path =
++    let dir = Filename.dirname path in
++    if Filename.basename dir = Filename.current_dir_name && dir <> path then
++      parent dir
++    else dir
++  in
++  let install_dir = parent (parent (parent script)) in
++  match @RELATIVE_PATHS@ && Sys.file_exists (install_dir / "lib" / "findlib" / "META") with
++  | true -> Some install_dir
++  | false -> None
++in
++
+ let location =
+-  match try_vars [
+-    ("OPAM_SWITCH_PREFIX", install_dir_from_opam_switch_prefix);
+-    ("CAML_LD_LIBRARY_PATH", install_dir_from_ld_library_path);
+-    ("OCAML_TOPLEVEL_PATH", install_dir_from_ocaml_toplevel_path);
+-  ] with
+-  | Some location -> location
+-  | None -> "@SITELIB@"
++  match self_location with
++  | Some _ -> self_location
++  | None ->
++    try_vars [
++      ("OPAM_SWITCH_PREFIX", install_dir_from_opam_switch_prefix);
++      ("CAML_LD_LIBRARY_PATH", install_dir_from_ld_library_path);
++      ("OCAML_TOPLEVEL_PATH", install_dir_from_ocaml_toplevel_path);
++    ]
+ in
+ 
+-let findlib_directory = match @RELATIVE_PATHS@ with
+-  | true -> location / "lib" / "findlib"
+-  | false -> "@SITELIB@/findlib"
++let findlib_directory = match @RELATIVE_PATHS@, location with
++  | true, Some location -> location / "lib" / "findlib"
++  | true, None | false, _ -> "@SITELIB@/findlib"
+ in
+ 
+ let () = Topdirs.dir_directory findlib_directory in
+@@ -126,8 +147,19 @@ let suffix = if is_native then "cmxs" else "cma" in
+  * The test works by executing the toplevel phrase "Topfind.reset" and
+  * checking whether this causes an error.
+  *)
++(* Tell the library where it is installed before it is first used *)
++let set_self_location () =
++  match self_location with
++  | Some dir ->
++    ignore (exec_test
++      (Printf.sprintf "Findlib_config.self_location := Some %S;;" dir))
++  | None -> ()
++in
++(* A toplevel which already links findlib has not located it yet either *)
++set_self_location ();
+ if not (exec_test "Topfind.reset;;") then (
+   Topdirs.dir_load Format.err_formatter (findlib_directory / ("findlib." ^ suffix));
++  set_self_location ();
+   Topdirs.dir_load Format.err_formatter (findlib_directory / ("findlib_top." ^ suffix)))
+ ;;
+ (* phrase has to end here otherwise Topfind is not accessible *)
+@@ -144,5 +176,8 @@ let is_native = (Gc.get ()).Gc.stack_limit = 0 in
+ let pred = if is_native then "native" else "byte" in
+ 
+ Topfind.add_predicates [ pred; "toploop" ];
+-Topfind.don't_load ["findlib"];
++(* findlib.internal and findlib.top are the packages holding the archives
++   loaded above. Loading them again would replace the Findlib module with a
++   new instance which does not know where it is installed. *)
++Topfind.don't_load ["findlib"; "findlib.internal"; "findlib.top"];
+ Topfind.announce ();;
